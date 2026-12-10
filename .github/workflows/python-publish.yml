@@ -1,39 +1,97 @@
-# This workflow will upload a Python Package using Twine when a release is created
-# For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-python#publishing-to-package-registries
-
-# This workflow uses actions that are not certified by GitHub.
-# They are provided by a third-party and are governed by
-# separate terms of service, privacy policy, and support
-# documentation.
-
-name: Upload Python Package
+name: Build and publish Python package
 
 on:
-  release:
-    types: [published]
+  pull_request:
+    paths:
+      - .github/workflows/python-publish.yml
+      - pyproject.toml
+      - touying/**
+      - README.md
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact version from pyproject.toml
+        required: true
+        type: string
+      publish:
+        description: Publish to PyPI (unchecked builds and tests only)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+concurrency:
+  group: python-publish-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  deploy:
-
+  build:
     runs-on: ubuntu-latest
-
     steps:
-    - uses: actions/checkout@v4
-    - name: Set up Python
-      uses: actions/setup-python@v3
-      with:
-        python-version: '3.x'
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install build
-    - name: Build package
-      run: python -m build
-    - name: Publish package
-      uses: pypa/gh-action-pypi-publish@27b31702a0e7fc50959f5ad993c78deac1bdfc29
-      with:
-        user: __token__
-        password: ${{ secrets.PYPI_API_TOKEN }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Verify requested version
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          EXPECTED_VERSION: ${{ inputs.version }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          python - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.request import urlopen
+
+          project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
+          version = project["version"]
+          if not os.environ["EXPECTED_VERSION"] or version != os.environ["EXPECTED_VERSION"]:
+              raise SystemExit(f"Requested version does not match pyproject.toml ({version})")
+          if os.environ["PUBLISH"] == "true":
+              if os.environ["GITHUB_REF"] != "refs/heads/main":
+                  raise SystemExit("Publishing is only allowed from main")
+              try:
+                  with urlopen(f"https://pypi.org/pypi/{project['name']}/{version}/json", timeout=30):
+                      raise SystemExit(f"{project['name']} {version} is already on PyPI")
+              except HTTPError as exc:
+                  if exc.code != 404:
+                      raise
+          PY
+      - name: Build and validate distributions
+        run: |
+          python -m pip install build twine
+          python -m build
+          python -m twine check --strict dist/*
+      - name: Smoke-test the installed wheel
+        run: |
+          python -m venv "$RUNNER_TEMP/touying-smoke"
+          "$RUNNER_TEMP/touying-smoke/bin/python" -m pip install dist/*.whl
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/touying-smoke/bin/touying" --help
+          "$RUNNER_TEMP/touying-smoke/bin/python" -c 'import touying; from importlib.metadata import version; print(version("touying"))'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-distributions
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/touying/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-distributions
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
